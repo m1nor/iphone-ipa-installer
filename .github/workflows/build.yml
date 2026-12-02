@@ -1,0 +1,45 @@
+name: Build macOS package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build and verify package
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            export VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          make package
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          hdiutil verify dist/iphone-ipa-installer-macos.dmg
+          mount_dir=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" dist/iphone-ipa-installer-macos.dmg
+          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
+          test "$(readlink "$mount_dir/Applications")" = /Applications
+          codesign --verify --deep --strict "$mount_dir/iPhone IPA Installer.app"
+          dist/iphone-ipa-installer --help
+      - name: Verify installation from source
+        run: |
+          make install install-app PREFIX="$RUNNER_TEMP/install" APPDIR="$RUNNER_TEMP/install/Applications"
+          "$RUNNER_TEMP/install/bin/iphone-ipa-installer" --list
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iphone-ipa-installer-macos
+          path: |
+            dist/iphone-ipa-installer-macos.dmg
+            dist/iphone-ipa-installer
+            dist/SHA256SUMS
+          if-no-files-found: error

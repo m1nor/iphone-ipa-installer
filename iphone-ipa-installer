@@ -1,0 +1,280 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'HELP'
+Usage:
+  iphone-ipa-installer [--device UDID] [--repo PATH] [--check] FILE.ipa
+  iphone-ipa-installer [--repo PATH] --list
+
+Without --device, select the only connected iPhone or, if none are connected, the only known iPhone.
+--list   List iPhones and their UDIDs.
+--check  Validate the IPA and device selection without installing.
+--repo   Store results in PATH/tmp/iphone-ipa-installer/. The default is ~/Library/Logs/iPhone IPA Installer/.
+
+Requires Xcode. You can leave Xcode closed.
+The iPhone must trust this Mac. If the iPhone is locked, installation resumes when it is unlocked. Press Ctrl+C to cancel.
+HELP
+}
+
+canonical_path() {
+  local path=$1 directory target
+  while [ -L "$path" ]; do
+    directory=$(cd -P "$(dirname "$path")" && pwd)
+    target=$(/usr/bin/readlink "$path")
+    case "$target" in /*) path=$target ;; *) path=$directory/$target ;; esac
+  done
+  directory=$(cd -P "$(dirname "$path")" && pwd)
+  printf "%s/%s\n" "$directory" "$(basename "$path")"
+}
+
+devicectl_json() {
+  /usr/bin/perl -MJSON::PP - "$@" <<'PERL'
+use strict;
+use warnings;
+binmode STDOUT, ':encoding(UTF-8)';
+binmode STDERR, ':encoding(UTF-8)';
+
+my ($action, $path, @args) = @ARGV;
+open my $file, '<:raw', $path or die "Cannot open $path: $!\n";
+my $data = decode_json(do { local $/; <$file> } // '');
+
+sub contains_lock_error {
+    my ($value) = @_;
+    if (ref($value) eq 'HASH') {
+        return 1 if ($value->{domain} // '') eq 'com.apple.dt.CoreDeviceError'
+            && encode_json([$value->{code}]) eq '[10003]';
+        return scalar grep { contains_lock_error($_) } values %$value;
+    }
+    return scalar grep { contains_lock_error($_) } @$value if ref($value) eq 'ARRAY';
+    return 0;
+}
+
+sub device_table {
+    return join '', map {
+        my @fields = map {
+            my $text = $_ // '';
+            $text =~ s/\\/\\\\/g;
+            $text =~ s/\t/\\t/g;
+            $text =~ s/\r/\\r/g;
+            $text =~ s/\n/\\n/g;
+            $text
+        } @{$_}{qw(name id)};
+        join("\t", @fields) . "\n"
+    } @_;
+}
+
+if ($action eq 'success') {
+    exit (($data->{info}{outcome} // '') eq 'success' && defined $data->{result} ? 0 : 1);
+}
+if ($action eq 'locked-error') {
+    exit (contains_lock_error($data) ? 0 : 1);
+}
+if ($action eq 'lock-state') {
+    my $locked = $data->{result}{passcodeRequired};
+    exit 1 unless JSON::PP::is_bool($locked);
+    print $locked ? "true\n" : "false\n";
+    exit 0;
+}
+if ($action eq 'iphones') {
+    my $devices = $data->{result}{devices};
+    die "devicectl did not report a device list.\n" unless ref($devices) eq 'ARRAY';
+    my @iphones;
+    for my $device (@$devices) {
+        my $hardware = $device->{properties}{hardware} // {};
+        my $legacy = $device->{hardwareProperties} // {};
+        next unless ($hardware->{reality} // $legacy->{reality} // '') eq 'physical'
+            && ($hardware->{deviceType} // $legacy->{deviceType} // '') eq 'iPhone';
+        my $connection = $device->{properties}{connection}{tunnelState}
+            // $device->{connectionProperties}{tunnelState} // '';
+        push @iphones, {
+            id => $hardware->{udid} // $legacy->{udid} // $device->{identifier},
+            name => $device->{properties}{state}{name} // $device->{deviceProperties}{name} // 'iPhone',
+            connected => $connection eq 'connected' ? JSON::PP::true : JSON::PP::false,
+        };
+    }
+    print JSON::PP->new->pretty->encode(\@iphones);
+    exit 0;
+}
+if ($action eq 'list') {
+    print device_table(@$data);
+    exit 0;
+}
+if ($action eq 'select') {
+    my ($id) = @args;
+    my @matches;
+    if (length $id) {
+        @matches = grep { defined $_->{id} && $_->{id} eq $id } @$data;
+        die "--device must match a physical iPhone shown by --list\n" unless @matches == 1;
+    } else {
+        @matches = grep { $_->{connected} } @$data;
+        @matches = @$data unless @matches;
+        die "No physical iPhone found. Connect an iPhone and confirm that it trusts this Mac.\n" unless @matches;
+        if (@matches > 1) {
+            print STDERR device_table(@matches);
+            die "Multiple iPhones found. Choose one with --device UDID.\n";
+        }
+    }
+    my $selected = $matches[0];
+    die "The selected iPhone did not report an identifier.\n" unless length($selected->{id} // '');
+    print "$selected->{id}\n$selected->{name}\n";
+    exit 0;
+}
+if ($action eq 'installed') {
+    my $apps = $data->{result}{apps};
+    exit 1 unless ref($apps) eq 'ARRAY';
+    my $expected = encode_json(\@args);
+    my @matches = grep {
+        encode_json([@{$_}{qw(bundleIdentifier version bundleVersion)}]) eq $expected
+    } @$apps;
+    exit (@matches == 1 ? 0 : 1);
+}
+die "Unknown JSON operation: $action\n";
+PERL
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+ipa=''; device=''; repo=''; action=install
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --device|--repo)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1: a value is required"
+      case "$1" in --device) device=$2 ;; --repo) repo=$2 ;; esac
+      shift 2 ;;
+    --list) action=list; shift ;;
+    --check) action=check; shift ;;
+    --) shift; [ "$#" -eq 1 ] && [ -z "$ipa" ] || die 'Specify exactly one IPA file'; ipa=$1; shift ;;
+    -*) die "Unknown option: $1" ;;
+    *) [ -z "$ipa" ] || die 'Specify exactly one IPA file'; ipa=$1; shift ;;
+  esac
+done
+if [ "$action" = list ]; then
+  [ -z "$ipa" ] || die '--list does not take an IPA file'
+else
+  [ -n "$ipa" ] || { usage >&2; exit 64; }
+  [ -f "$ipa" ] || die "File not found: $ipa"
+  ipa=$(canonical_path "$ipa")
+fi
+for tool in xcrun codesign; do
+  command -v "$tool" >/dev/null || die "Required command not found: $tool"
+done
+xcrun --find devicectl >/dev/null 2>&1 || die 'devicectl was not found. Install Xcode and select it with xcode-select.'
+if [ -n "$repo" ]; then
+  [ -d "$repo" ] || die "--repo directory not found: $repo"
+  logs=$(canonical_path "$repo")/tmp/iphone-ipa-installer
+else
+  logs="$HOME/Library/Logs/iPhone IPA Installer"
+fi
+mkdir -p "$logs"
+work=$(/usr/bin/mktemp -d "$logs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+printf 'Results: %s\n' "$work"
+
+locked_failure() {
+  local stage=$1
+  devicectl_json locked-error "$work/$stage.json" >/dev/null 2>&1 ||
+    /usr/bin/grep -Eiq 'device (is|was)( (currently|still))? locked' "$work/$stage.log"
+}
+
+device_attempt() {
+  local stage=$1; shift
+  : >"$work/$stage.json"
+  if xcrun devicectl "$@" --quiet --json-output "$work/$stage.json" >"$work/$stage.log" 2>&1; then
+    devicectl_json success "$work/$stage.json" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+wait_for_unlock() {
+  local announced=0 locked timestamp
+  while :; do
+    if device_attempt lock-state device info lockState --device "$device" --timeout 10; then
+      locked=$(devicectl_json lock-state "$work/lock-state.json") || die "iOS did not report the lock state. Results: $work"
+    elif locked_failure lock-state; then
+      locked=true
+    else
+      cat "$work/lock-state.log" >&2
+      die "Could not check the iPhone lock state. Results: $work"
+    fi
+    timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '{"at":"%s","locked":%s}\n' "$timestamp" "$locked" >>"$work/unlock-history.jsonl"
+    printf '{"at":"%s","waiting":%s}\n' "$timestamp" "$locked" >"$work/unlock-wait.json"
+    if [ "$locked" = false ]; then
+      if [ "$announced" -eq 1 ]; then printf 'iPhone unlocked. Continuing the installation.\n'; fi
+      return 0
+    fi
+    if [ "$announced" -eq 0 ]; then
+      printf 'iPhone is locked. Unlock it to continue the installation.\n'
+      announced=1
+    fi
+    sleep 2
+  done
+}
+
+run_device() {
+  local stage=$1 attempt=0; shift
+  while :; do
+    if device_attempt "$stage" "$@"; then return 0; fi
+    if locked_failure "$stage"; then
+      attempt=$((attempt + 1))
+      cp "$work/$stage.json" "$work/$stage-locked-$attempt.json"
+      cp "$work/$stage.log" "$work/$stage-locked-$attempt.log"
+      printf 'iOS paused the operation because the iPhone is locked.\n'
+      wait_for_unlock
+      continue
+    fi
+    cat "$work/$stage.log" >&2
+    die "The $stage step failed. Results: $work"
+  done
+}
+
+run_device devices list devices --timeout 15
+devicectl_json iphones "$work/devices.json" >"$work/iphones.json"
+if [ "$action" = list ]; then
+  devicectl_json list "$work/iphones.json"
+  exit 0
+fi
+selection=$(devicectl_json select "$work/iphones.json" "$device")
+device=${selection%%$'\n'*}
+name=${selection#*$'\n'}
+
+cp "$ipa" "$work/selected.ipa"
+/usr/bin/unzip -tqq "$work/selected.ipa" >"$work/zip-check.log" 2>&1 || die "The IPA is damaged or encrypted. Results: $work"
+/usr/bin/zipinfo -1 "$work/selected.ipa" >"$work/zip-paths.txt"
+/usr/bin/awk 'BEGIN {bad=0} /^\// || /(^|\/)\.\.(\/|$)/ || /\\/ {bad=1} END {exit bad}' "$work/zip-paths.txt" || die 'The IPA contains invalid paths'
+/usr/bin/zipinfo -l "$work/selected.ipa" >"$work/zip-modes.txt"
+if /usr/bin/grep -Eq '^[lbcps]' "$work/zip-modes.txt"; then
+  die 'The IPA contains symbolic links or special files'
+fi
+/usr/bin/ditto -x -k "$work/selected.ipa" "$work/extracted" >"$work/extract.log" 2>&1 || die "Could not extract the IPA. Results: $work"
+shopt -s nullglob
+apps=("$work"/extracted/Payload/*.app)
+[ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || die 'The IPA must contain exactly one Payload/*.app bundle'
+app=${apps[0]}
+/usr/bin/plutil -convert json -o "$work/app-info.json" "$app/Info.plist" || die 'Could not read the app Info.plist'
+plist="$app/Info.plist"
+bundle=$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$plist") && [ -n "$bundle" ] &&
+  version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist") && [ -n "$version" ] &&
+  build=$(/usr/bin/plutil -extract CFBundleVersion raw -expect string -o - "$plist") && [ -n "$build" ] &&
+  /usr/bin/perl -MJSON::PP -0777 -ne '
+    my $platforms = decode_json($_)->{CFBundleSupportedPlatforms};
+    exit !(ref($platforms) eq "ARRAY" && grep { $_ eq "iPhoneOS" } @$platforms);
+  ' "$work/app-info.json" || die 'The IPA is missing required iPhone app metadata'
+if ! codesign --verify --deep --strict "$app" >"$work/signature.log" 2>&1; then
+  cat "$work/signature.log" >&2
+  die "App signature verification failed. Results: $work"
+fi
+printf 'App: %s, version %s (%s)\niPhone: %s\n' "$bundle" "$version" "$build" "$name"
+if [ "$action" = check ]; then
+  printf 'Validation successful. No app was installed.\n'
+  exit 0
+fi
+wait_for_unlock
+run_device install device install app --device "$device" "$app" --timeout 120
+wait_for_unlock
+run_device installed-app device info apps --device "$device" --include-default-apps --bundle-id "$bundle" --timeout 20
+devicectl_json installed "$work/installed-app.json" "$bundle" "$version" "$build" >/dev/null ||
+  die "Could not confirm installation. The iPhone did not report the expected app version and build. Results: $work"
+printf 'Installed on %s: %s, version %s (%s).\n' "$name" "$bundle" "$version" "$build"
