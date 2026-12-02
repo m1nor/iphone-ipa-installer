@@ -1,0 +1,189 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+usage() {
+  cat <<'HELP'
+Usage:
+  iphone-ipa-installer [--device UDID] [--repo PATH] [--check] FILE.ipa
+  iphone-ipa-installer [--repo PATH] --list
+
+Without --device, select the only connected iPhone or, if none are connected, the only known iPhone.
+--list   List iPhones and their UDIDs.
+--check  Validate the IPA and device selection without installing.
+--repo   Store results in PATH/tmp/iphone-ipa-installer/. The default is ~/Library/Logs/iPhone IPA Installer/.
+
+Requires Xcode. You can leave Xcode closed.
+The iPhone must trust this Mac. If the iPhone is locked, installation resumes when it is unlocked. Press Ctrl+C to cancel.
+HELP
+}
+
+canonical_path() {
+  local path=$1 directory target
+  while [ -L "$path" ]; do
+    directory=$(cd -P "$(dirname "$path")" && pwd)
+    target=$(/usr/bin/readlink "$path")
+    case "$target" in /*) path=$target ;; *) path=$directory/$target ;; esac
+  done
+  directory=$(cd -P "$(dirname "$path")" && pwd)
+  printf "%s/%s\n" "$directory" "$(basename "$path")"
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+ipa=''; device=''; repo=''; action=install
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --device|--repo)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || die "$1: a value is required"
+      case "$1" in --device) device=$2 ;; --repo) repo=$2 ;; esac
+      shift 2 ;;
+    --list) action=list; shift ;;
+    --check) action=check; shift ;;
+    --) shift; [ "$#" -eq 1 ] && [ -z "$ipa" ] || die 'Specify exactly one IPA file'; ipa=$1; shift ;;
+    -*) die "Unknown option: $1" ;;
+    *) [ -z "$ipa" ] || die 'Specify exactly one IPA file'; ipa=$1; shift ;;
+  esac
+done
+if [ "$action" = list ]; then
+  [ -z "$ipa" ] || die '--list does not take an IPA file'
+else
+  [ -n "$ipa" ] || { usage >&2; exit 64; }
+  [ -f "$ipa" ] || die "File not found: $ipa"
+  ipa=$(canonical_path "$ipa")
+fi
+for tool in xcrun jq codesign; do
+  command -v "$tool" >/dev/null || die "Required command not found: $tool"
+done
+xcrun --find devicectl >/dev/null 2>&1 || die 'devicectl was not found. Install Xcode and select it with xcode-select.'
+if [ -n "$repo" ]; then
+  [ -d "$repo" ] || die "--repo directory not found: $repo"
+  logs=$(canonical_path "$repo")/tmp/iphone-ipa-installer
+else
+  logs="$HOME/Library/Logs/iPhone IPA Installer"
+fi
+mkdir -p "$logs"
+work=$(/usr/bin/mktemp -d "$logs/$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")
+printf 'Results: %s\n' "$work"
+
+locked_failure() {
+  local stage=$1
+  jq -e 'any(.. | objects; .domain? == "com.apple.dt.CoreDeviceError" and .code? == 10003)' "$work/$stage.json" >/dev/null 2>&1 ||
+    /usr/bin/grep -Eiq 'device (is|was)( (currently|still))? locked' "$work/$stage.log"
+}
+
+device_attempt() {
+  local stage=$1; shift
+  : >"$work/$stage.json"
+  if xcrun devicectl "$@" --quiet --json-output "$work/$stage.json" >"$work/$stage.log" 2>&1; then
+    jq -e '.info.outcome == "success" and .result != null' "$work/$stage.json" >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
+wait_for_unlock() {
+  local announced=0 locked
+  while :; do
+    if device_attempt lock-state device info lockState --device "$device" --timeout 10; then
+      jq -e '.result.passcodeRequired | type == "boolean"' "$work/lock-state.json" >/dev/null || die "iOS did not report the lock state. Results: $work"
+      locked=$(jq -r '.result.passcodeRequired' "$work/lock-state.json")
+    elif locked_failure lock-state; then
+      locked=true
+    else
+      cat "$work/lock-state.log" >&2
+      die "Could not check the iPhone lock state. Results: $work"
+    fi
+    jq -cn --argjson locked "$locked" '{at:(now|todateiso8601),locked:$locked}' >>"$work/unlock-history.jsonl"
+    jq -n --argjson locked "$locked" '{at:(now|todateiso8601),waiting:$locked}' >"$work/unlock-wait.json"
+    if [ "$locked" = false ]; then
+      if [ "$announced" -eq 1 ]; then printf 'iPhone unlocked. Continuing the installation.\n'; fi
+      return 0
+    fi
+    if [ "$announced" -eq 0 ]; then
+      printf 'iPhone is locked. Unlock it to continue the installation.\n'
+      announced=1
+    fi
+    sleep 2
+  done
+}
+
+run_device() {
+  local stage=$1 attempt=0; shift
+  while :; do
+    if device_attempt "$stage" "$@"; then return 0; fi
+    if locked_failure "$stage"; then
+      attempt=$((attempt + 1))
+      cp "$work/$stage.json" "$work/$stage-locked-$attempt.json"
+      cp "$work/$stage.log" "$work/$stage-locked-$attempt.log"
+      printf 'iOS paused the operation because the iPhone is locked.\n'
+      wait_for_unlock
+      continue
+    fi
+    cat "$work/$stage.log" >&2
+    die "The $stage step failed. Results: $work"
+  done
+}
+
+run_device devices list devices --timeout 15
+jq '[.result.devices[] | select(
+  (.properties.hardware.reality // .hardwareProperties.reality) == "physical" and
+  (.properties.hardware.deviceType // .hardwareProperties.deviceType) == "iPhone") |
+  {id: (.properties.hardware.udid // .hardwareProperties.udid // .identifier),
+   name: (.properties.state.name // .deviceProperties.name // "iPhone"),
+   connected: ((.properties.connection.tunnelState // .connectionProperties.tunnelState) == "connected")}]' "$work/devices.json" >"$work/iphones.json"
+if [ "$action" = list ]; then
+  jq -r '.[] | [.name, .id] | @tsv' "$work/iphones.json"
+  exit 0
+fi
+if [ -z "$device" ]; then
+  candidates=$(jq -c '. as $all | map(select(.connected)) | if length > 0 then . else $all end' "$work/iphones.json")
+  count=$(jq 'length' <<<"$candidates")
+  [ "$count" -gt 0 ] || die 'No physical iPhone found. Connect an iPhone and confirm that it trusts this Mac.'
+  if [ "$count" -ne 1 ]; then
+    jq -r '.[] | [.name, .id] | @tsv' <<<"$candidates" >&2
+    die 'Multiple iPhones found. Choose one with --device UDID.'
+  fi
+  device=$(jq -r '.[0].id' <<<"$candidates")
+fi
+jq -e --arg id "$device" '[.[] | select(.id == $id)] | length == 1' "$work/iphones.json" >/dev/null || die '--device must match a physical iPhone shown by --list'
+name=$(jq -r --arg id "$device" '.[] | select(.id == $id) | .name' "$work/iphones.json")
+
+cp "$ipa" "$work/selected.ipa"
+/usr/bin/unzip -tqq "$work/selected.ipa" >"$work/zip-check.log" 2>&1 || die "The IPA is damaged or encrypted. Results: $work"
+/usr/bin/zipinfo -1 "$work/selected.ipa" >"$work/zip-paths.txt"
+/usr/bin/awk 'BEGIN {bad=0} /^\// || /(^|\/)\.\.(\/|$)/ || /\\/ {bad=1} END {exit bad}' "$work/zip-paths.txt" || die 'The IPA contains invalid paths'
+/usr/bin/zipinfo -l "$work/selected.ipa" >"$work/zip-modes.txt"
+if /usr/bin/grep -Eq '^[lbcps]' "$work/zip-modes.txt"; then
+  die 'The IPA contains symbolic links or special files'
+fi
+/usr/bin/ditto -x -k "$work/selected.ipa" "$work/extracted" >"$work/extract.log" 2>&1 || die "Could not extract the IPA. Results: $work"
+shopt -s nullglob
+apps=("$work"/extracted/Payload/*.app)
+[ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || die 'The IPA must contain exactly one Payload/*.app bundle'
+app=${apps[0]}
+/usr/bin/plutil -convert json -o "$work/app-info.json" "$app/Info.plist" || die 'Could not read the app Info.plist'
+jq -e '(.CFBundleSupportedPlatforms | index("iPhoneOS")) != null and
+  (.CFBundleIdentifier | type == "string" and length > 0) and
+  (.CFBundleShortVersionString | type == "string" and length > 0) and
+  (.CFBundleVersion | type == "string" and length > 0)' "$work/app-info.json" >/dev/null || die 'The IPA is missing required iPhone app metadata'
+bundle=$(jq -r '.CFBundleIdentifier' "$work/app-info.json")
+version=$(jq -r '.CFBundleShortVersionString' "$work/app-info.json")
+build=$(jq -r '.CFBundleVersion' "$work/app-info.json")
+if ! codesign --verify --deep --strict "$app" >"$work/signature.log" 2>&1; then
+  cat "$work/signature.log" >&2
+  die "App signature verification failed. Results: $work"
+fi
+printf 'App: %s, version %s (%s)\niPhone: %s\n' "$bundle" "$version" "$build" "$name"
+if [ "$action" = check ]; then
+  printf 'Validation successful. No app was installed.\n'
+  exit 0
+fi
+wait_for_unlock
+run_device install device install app --device "$device" "$app" --timeout 120
+wait_for_unlock
+run_device installed-app device info apps --device "$device" --include-default-apps --bundle-id "$bundle" --timeout 20
+jq -e --arg id "$bundle" --arg version "$version" --arg build "$build" \
+  '[.result.apps[] | select(.bundleIdentifier == $id and .version == $version and .bundleVersion == $build)] | length == 1' \
+  "$work/installed-app.json" >/dev/null || die "Could not confirm installation. The iPhone did not report the expected app version and build. Results: $work"
+printf 'Installed on %s: %s, version %s (%s).\n' "$name" "$bundle" "$version" "$build"
