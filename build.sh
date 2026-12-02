@@ -18,8 +18,8 @@ app="$stage/$(basename "$target")"
 plist="$app/Contents/Info.plist"
 /bin/cp "$source_dir/Info.plist" "$plist"
 /bin/cp "$source_dir/iphone-ipa-installer" "$source_dir/assets/AppIcon.icns" "$app/Contents/Resources/"
-/usr/bin/plutil -insert CFBundleShortVersionString -string "${VERSION:-0.1.4}" "$plist"
-/usr/bin/plutil -insert CFBundleVersion -string "${VERSION:-0.1.4}" "$plist"
+/usr/bin/plutil -insert CFBundleShortVersionString -string "${VERSION:-0.1.5}" "$plist"
+/usr/bin/plutil -insert CFBundleVersion -string "${VERSION:-0.1.5}" "$plist"
 sdk=$(/usr/bin/xcrun --sdk macosx --show-sdk-path)
 for arch in arm64 x86_64; do
     /usr/bin/xcrun swiftc -parse-as-library -O -module-cache-path "$stage/module-cache" -sdk "$sdk" -target "$arch-apple-macos13.0" \

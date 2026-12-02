@@ -2,6 +2,12 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct Device: Decodable, Identifiable {
+    let id: String
+    let name: String
+    let connected: Bool
+}
+
 @MainActor
 final class Installer: ObservableObject {
     @Published private(set) var fileName: String?
@@ -9,7 +15,11 @@ final class Installer: ObservableObject {
     @Published private(set) var isInstalling = false
     @Published private(set) var isStopping = false
     @Published private(set) var logsURL: URL?
+    @Published private(set) var deviceOptions: [Device]?
+    @Published var selectedDeviceID: String?
+    private let lastDeviceKey = "LastInstalledDevice"
     private var queue: [URL] = []
+    private var target: Device?
     private var earlierFailures = 0
     private var quitOnSuccess = false
     private var process: Process?
@@ -20,10 +30,11 @@ final class Installer: ObservableObject {
         let files = urls.filter { $0.isFileURL && $0.pathExtension.lowercased() == "ipa" }
         guard !files.isEmpty else { return }
         queue.append(contentsOf: files)
-        if !isInstalling {
+        if !isInstalling && deviceOptions == nil {
             earlierFailures = 0
             quitOnSuccess = fromFinder
-            installNext()
+            target = nil
+            findDevices(requireConfirmation: false)
         }
     }
 
@@ -40,23 +51,83 @@ final class Installer: ObservableObject {
         }
     }
 
+    func refreshDevices() {
+        findDevices(requireConfirmation: true)
+    }
+
+    func continueInstallation() {
+        guard let device = deviceOptions?.first(where: { $0.id == selectedDeviceID }) else { return }
+        startInstallation(on: device)
+    }
+
+    func cancelSelection() {
+        queue.removeAll()
+        deviceOptions = nil
+        selectedDeviceID = nil
+        status = "Installation canceled."
+    }
+
+    private func findDevices(requireConfirmation: Bool) {
+        guard let file = queue.first else { return }
+        fileName = file.lastPathComponent
+        let preferredID = selectedDeviceID ?? UserDefaults.standard.string(forKey: lastDeviceKey)
+        deviceOptions = nil
+        status = "Looking for iPhones…"
+        run(["--device-options"]) { succeeded in
+            guard succeeded else {
+                self.queue.removeAll()
+                return
+            }
+            guard let url = self.logsURL?.appendingPathComponent("device-options.json"),
+                  let data = try? Data(contentsOf: url),
+                  let devices = try? JSONDecoder().decode([Device].self, from: data) else {
+                self.queue.removeAll()
+                self.status = "Could not read the list of iPhones."
+                return
+            }
+            if !requireConfirmation && devices.count == 1, let device = devices.first {
+                self.startInstallation(on: device)
+                return
+            }
+            self.selectedDeviceID = devices.first(where: { $0.id == preferredID })?.id
+            if devices.count == 1 { self.selectedDeviceID = devices.first?.id }
+            self.deviceOptions = devices
+            self.status = devices.isEmpty
+                ? "Connect an iPhone, confirm that it trusts this Mac, then refresh."
+                : "Choose the iPhone for this installation."
+        }
+    }
+
+    private func startInstallation(on device: Device) {
+        deviceOptions = nil
+        selectedDeviceID = nil
+        target = device
+        installNext()
+    }
+
     private func installNext() {
-        guard !queue.isEmpty else { return }
+        guard let device = target, !queue.isEmpty else { return }
         let url = queue.removeFirst()
         fileName = url.lastPathComponent
-        status = "Checking the IPA and connected iPhone…"
+        status = "Checking the IPA and selected iPhone…"
+        run(["--device", device.id, "--", url.path]) { succeeded in
+            if succeeded { UserDefaults.standard.set(device.id, forKey: self.lastDeviceKey) }
+            self.finishInstallation(succeeded: succeeded)
+        }
+    }
+
+    private func run(_ arguments: [String], completion: @escaping (Bool) -> Void) {
         logsURL = nil
         isInstalling = true
-
         guard let script = Bundle.main.url(forResource: "iphone-ipa-installer", withExtension: nil) else {
             status = "The installer is missing from this copy of the app."
-            finish(succeeded: false)
+            finishRun(succeeded: false, completion: completion)
             return
         }
         let task = Process()
         let output = Pipe()
         task.executableURL = URL(fileURLWithPath: "/bin/bash")
-        task.arguments = [script.path, "--", url.path]
+        task.arguments = [script.path] + arguments
         task.standardInput = FileHandle.nullDevice
         task.standardOutput = output
         task.standardError = output
@@ -65,7 +136,7 @@ final class Installer: ObservableObject {
             process = task
         } catch {
             status = "Could not start the installer. \(error.localizedDescription)"
-            finish(succeeded: false)
+            finishRun(succeeded: false, completion: completion)
             return
         }
 
@@ -76,7 +147,7 @@ final class Installer: ObservableObject {
             }
             task.waitUntilExit()
             let succeeded = task.terminationStatus == 0
-            DispatchQueue.main.async { self.finish(succeeded: succeeded) }
+            DispatchQueue.main.async { self.finishRun(succeeded: succeeded, completion: completion) }
         }
     }
 
@@ -106,14 +177,20 @@ final class Installer: ObservableObject {
         }
     }
 
-    private func finish(succeeded: Bool) {
+    private func finishRun(succeeded: Bool, completion: (Bool) -> Void) {
         let stopped = isStopping
         isInstalling = false
         isStopping = false
         process = nil
         if stopped {
             status = "Stopped. Check the iPhone if installation had already started."
-        } else if !queue.isEmpty {
+        } else {
+            completion(succeeded)
+        }
+    }
+
+    private func finishInstallation(succeeded: Bool) {
+        if !queue.isEmpty {
             if !succeeded { earlierFailures += 1 }
             installNext()
         } else if succeeded && earlierFailures == 0 && quitOnSuccess {
@@ -150,21 +227,47 @@ struct InstallerView: View {
             if installer.isInstalling {
                 ProgressView().progressViewStyle(.linear).accessibilityLabel("Installation in progress")
             }
-            HStack {
-                if let logs = installer.logsURL {
-                    Button("Show Logs") { NSWorkspace.shared.open(logs) }
+            if let devices = installer.deviceOptions {
+                if !devices.isEmpty {
+                    Picker("iPhone", selection: $installer.selectedDeviceID) {
+                        Text("Select an iPhone").tag(nil as String?)
+                        ForEach(devices) { device in
+                            Text("\(device.name) — \(device.id)\(device.connected ? "" : " (offline)")")
+                                .tag(Optional(device.id))
+                        }
+                    }
+                    .pickerStyle(.menu)
                 }
-                Spacer()
-                if installer.isInstalling {
-                    Button("Stop", action: installer.stop).disabled(installer.isStopping)
+                HStack {
+                    Button("Refresh", action: installer.refreshDevices)
+                    Spacer()
+                    Button("Cancel", action: installer.cancelSelection)
+                        .keyboardShortcut(.cancelAction)
+                    Button("Continue", action: installer.continueInstallation)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(installer.selectedDeviceID == nil)
                 }
-                Button("Open IPA…", action: chooseFiles)
-                    .keyboardShortcut("o", modifiers: .command)
-                    .disabled(installer.isInstalling)
+            } else {
+                installationActions
             }
         }
         .padding(24)
         .frame(minWidth: 480, idealWidth: 540, maxWidth: .infinity)
+    }
+
+    private var installationActions: some View {
+        HStack {
+            if let logs = installer.logsURL {
+                Button("Show Logs") { NSWorkspace.shared.open(logs) }
+            }
+            Spacer()
+            if installer.isInstalling {
+                Button("Stop", action: installer.stop).disabled(installer.isStopping)
+            }
+            Button("Open IPA…", action: chooseFiles)
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(installer.isInstalling)
+        }
     }
 
     private func chooseFiles() {

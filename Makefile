@@ -1,7 +1,7 @@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 APPDIR ?= $(HOME)/Applications
-VERSION ?= 0.1.4
+VERSION ?= 0.1.5
 
 APP := iPhone IPA Installer.app
 DMG := iphone-ipa-installer-macos.dmg
