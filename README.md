@@ -5,7 +5,6 @@ Install a signed iOS app package (`.ipa`) on a physical iPhone from Terminal or 
 ## Requirements
 
 - macOS with Xcode selected as the active developer directory and `devicectl` available.
-- `jq` available in Terminal.
 - An iPhone that trusts this Mac and an IPA signed and provisioned for that device. Enable Developer Mode if the build requires it.
 
 ## Install

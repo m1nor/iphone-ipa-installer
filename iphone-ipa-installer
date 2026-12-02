@@ -29,6 +29,111 @@ canonical_path() {
   printf "%s/%s\n" "$directory" "$(basename "$path")"
 }
 
+devicectl_json() {
+  /usr/bin/perl -MJSON::PP - "$@" <<'PERL'
+use strict;
+use warnings;
+binmode STDOUT, ':encoding(UTF-8)';
+binmode STDERR, ':encoding(UTF-8)';
+
+my ($action, $path, @args) = @ARGV;
+open my $file, '<:raw', $path or die "Cannot open $path: $!\n";
+my $data = decode_json(do { local $/; <$file> } // '');
+
+sub contains_lock_error {
+    my ($value) = @_;
+    if (ref($value) eq 'HASH') {
+        return 1 if ($value->{domain} // '') eq 'com.apple.dt.CoreDeviceError'
+            && encode_json([$value->{code}]) eq '[10003]';
+        return scalar grep { contains_lock_error($_) } values %$value;
+    }
+    return scalar grep { contains_lock_error($_) } @$value if ref($value) eq 'ARRAY';
+    return 0;
+}
+
+sub device_table {
+    return join '', map {
+        my @fields = map {
+            my $text = $_ // '';
+            $text =~ s/\\/\\\\/g;
+            $text =~ s/\t/\\t/g;
+            $text =~ s/\r/\\r/g;
+            $text =~ s/\n/\\n/g;
+            $text
+        } @{$_}{qw(name id)};
+        join("\t", @fields) . "\n"
+    } @_;
+}
+
+if ($action eq 'success') {
+    exit (($data->{info}{outcome} // '') eq 'success' && defined $data->{result} ? 0 : 1);
+}
+if ($action eq 'locked-error') {
+    exit (contains_lock_error($data) ? 0 : 1);
+}
+if ($action eq 'lock-state') {
+    my $locked = $data->{result}{passcodeRequired};
+    exit 1 unless JSON::PP::is_bool($locked);
+    print $locked ? "true\n" : "false\n";
+    exit 0;
+}
+if ($action eq 'iphones') {
+    my $devices = $data->{result}{devices};
+    die "devicectl did not report a device list.\n" unless ref($devices) eq 'ARRAY';
+    my @iphones;
+    for my $device (@$devices) {
+        my $hardware = $device->{properties}{hardware} // {};
+        my $legacy = $device->{hardwareProperties} // {};
+        next unless ($hardware->{reality} // $legacy->{reality} // '') eq 'physical'
+            && ($hardware->{deviceType} // $legacy->{deviceType} // '') eq 'iPhone';
+        my $connection = $device->{properties}{connection}{tunnelState}
+            // $device->{connectionProperties}{tunnelState} // '';
+        push @iphones, {
+            id => $hardware->{udid} // $legacy->{udid} // $device->{identifier},
+            name => $device->{properties}{state}{name} // $device->{deviceProperties}{name} // 'iPhone',
+            connected => $connection eq 'connected' ? JSON::PP::true : JSON::PP::false,
+        };
+    }
+    print JSON::PP->new->pretty->encode(\@iphones);
+    exit 0;
+}
+if ($action eq 'list') {
+    print device_table(@$data);
+    exit 0;
+}
+if ($action eq 'select') {
+    my ($id) = @args;
+    my @matches;
+    if (length $id) {
+        @matches = grep { defined $_->{id} && $_->{id} eq $id } @$data;
+        die "--device must match a physical iPhone shown by --list\n" unless @matches == 1;
+    } else {
+        @matches = grep { $_->{connected} } @$data;
+        @matches = @$data unless @matches;
+        die "No physical iPhone found. Connect an iPhone and confirm that it trusts this Mac.\n" unless @matches;
+        if (@matches > 1) {
+            print STDERR device_table(@matches);
+            die "Multiple iPhones found. Choose one with --device UDID.\n";
+        }
+    }
+    my $selected = $matches[0];
+    die "The selected iPhone did not report an identifier.\n" unless length($selected->{id} // '');
+    print "$selected->{id}\n$selected->{name}\n";
+    exit 0;
+}
+if ($action eq 'installed') {
+    my $apps = $data->{result}{apps};
+    exit 1 unless ref($apps) eq 'ARRAY';
+    my $expected = encode_json(\@args);
+    my @matches = grep {
+        encode_json([@{$_}{qw(bundleIdentifier version bundleVersion)}]) eq $expected
+    } @$apps;
+    exit (@matches == 1 ? 0 : 1);
+}
+die "Unknown JSON operation: $action\n";
+PERL
+}
+
 die() { printf '%s\n' "$*" >&2; exit 1; }
 ipa=''; device=''; repo=''; action=install
 while [ "$#" -gt 0 ]; do
@@ -52,7 +157,7 @@ else
   [ -f "$ipa" ] || die "File not found: $ipa"
   ipa=$(canonical_path "$ipa")
 fi
-for tool in xcrun jq codesign; do
+for tool in xcrun codesign; do
   command -v "$tool" >/dev/null || die "Required command not found: $tool"
 done
 xcrun --find devicectl >/dev/null 2>&1 || die 'devicectl was not found. Install Xcode and select it with xcode-select.'
@@ -68,7 +173,7 @@ printf 'Results: %s\n' "$work"
 
 locked_failure() {
   local stage=$1
-  jq -e 'any(.. | objects; .domain? == "com.apple.dt.CoreDeviceError" and .code? == 10003)' "$work/$stage.json" >/dev/null 2>&1 ||
+  devicectl_json locked-error "$work/$stage.json" >/dev/null 2>&1 ||
     /usr/bin/grep -Eiq 'device (is|was)( (currently|still))? locked' "$work/$stage.log"
 }
 
@@ -76,26 +181,26 @@ device_attempt() {
   local stage=$1; shift
   : >"$work/$stage.json"
   if xcrun devicectl "$@" --quiet --json-output "$work/$stage.json" >"$work/$stage.log" 2>&1; then
-    jq -e '.info.outcome == "success" and .result != null' "$work/$stage.json" >/dev/null 2>&1
+    devicectl_json success "$work/$stage.json" >/dev/null 2>&1
   else
     return 1
   fi
 }
 
 wait_for_unlock() {
-  local announced=0 locked
+  local announced=0 locked timestamp
   while :; do
     if device_attempt lock-state device info lockState --device "$device" --timeout 10; then
-      jq -e '.result.passcodeRequired | type == "boolean"' "$work/lock-state.json" >/dev/null || die "iOS did not report the lock state. Results: $work"
-      locked=$(jq -r '.result.passcodeRequired' "$work/lock-state.json")
+      locked=$(devicectl_json lock-state "$work/lock-state.json") || die "iOS did not report the lock state. Results: $work"
     elif locked_failure lock-state; then
       locked=true
     else
       cat "$work/lock-state.log" >&2
       die "Could not check the iPhone lock state. Results: $work"
     fi
-    jq -cn --argjson locked "$locked" '{at:(now|todateiso8601),locked:$locked}' >>"$work/unlock-history.jsonl"
-    jq -n --argjson locked "$locked" '{at:(now|todateiso8601),waiting:$locked}' >"$work/unlock-wait.json"
+    timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    printf '{"at":"%s","locked":%s}\n' "$timestamp" "$locked" >>"$work/unlock-history.jsonl"
+    printf '{"at":"%s","waiting":%s}\n' "$timestamp" "$locked" >"$work/unlock-wait.json"
     if [ "$locked" = false ]; then
       if [ "$announced" -eq 1 ]; then printf 'iPhone unlocked. Continuing the installation.\n'; fi
       return 0
@@ -126,28 +231,14 @@ run_device() {
 }
 
 run_device devices list devices --timeout 15
-jq '[.result.devices[] | select(
-  (.properties.hardware.reality // .hardwareProperties.reality) == "physical" and
-  (.properties.hardware.deviceType // .hardwareProperties.deviceType) == "iPhone") |
-  {id: (.properties.hardware.udid // .hardwareProperties.udid // .identifier),
-   name: (.properties.state.name // .deviceProperties.name // "iPhone"),
-   connected: ((.properties.connection.tunnelState // .connectionProperties.tunnelState) == "connected")}]' "$work/devices.json" >"$work/iphones.json"
+devicectl_json iphones "$work/devices.json" >"$work/iphones.json"
 if [ "$action" = list ]; then
-  jq -r '.[] | [.name, .id] | @tsv' "$work/iphones.json"
+  devicectl_json list "$work/iphones.json"
   exit 0
 fi
-if [ -z "$device" ]; then
-  candidates=$(jq -c '. as $all | map(select(.connected)) | if length > 0 then . else $all end' "$work/iphones.json")
-  count=$(jq 'length' <<<"$candidates")
-  [ "$count" -gt 0 ] || die 'No physical iPhone found. Connect an iPhone and confirm that it trusts this Mac.'
-  if [ "$count" -ne 1 ]; then
-    jq -r '.[] | [.name, .id] | @tsv' <<<"$candidates" >&2
-    die 'Multiple iPhones found. Choose one with --device UDID.'
-  fi
-  device=$(jq -r '.[0].id' <<<"$candidates")
-fi
-jq -e --arg id "$device" '[.[] | select(.id == $id)] | length == 1' "$work/iphones.json" >/dev/null || die '--device must match a physical iPhone shown by --list'
-name=$(jq -r --arg id "$device" '.[] | select(.id == $id) | .name' "$work/iphones.json")
+selection=$(devicectl_json select "$work/iphones.json" "$device")
+device=${selection%%$'\n'*}
+name=${selection#*$'\n'}
 
 cp "$ipa" "$work/selected.ipa"
 /usr/bin/unzip -tqq "$work/selected.ipa" >"$work/zip-check.log" 2>&1 || die "The IPA is damaged or encrypted. Results: $work"
@@ -163,13 +254,14 @@ apps=("$work"/extracted/Payload/*.app)
 [ "${#apps[@]}" -eq 1 ] && [ -d "${apps[0]}" ] || die 'The IPA must contain exactly one Payload/*.app bundle'
 app=${apps[0]}
 /usr/bin/plutil -convert json -o "$work/app-info.json" "$app/Info.plist" || die 'Could not read the app Info.plist'
-jq -e '(.CFBundleSupportedPlatforms | index("iPhoneOS")) != null and
-  (.CFBundleIdentifier | type == "string" and length > 0) and
-  (.CFBundleShortVersionString | type == "string" and length > 0) and
-  (.CFBundleVersion | type == "string" and length > 0)' "$work/app-info.json" >/dev/null || die 'The IPA is missing required iPhone app metadata'
-bundle=$(jq -r '.CFBundleIdentifier' "$work/app-info.json")
-version=$(jq -r '.CFBundleShortVersionString' "$work/app-info.json")
-build=$(jq -r '.CFBundleVersion' "$work/app-info.json")
+plist="$app/Info.plist"
+bundle=$(/usr/bin/plutil -extract CFBundleIdentifier raw -expect string -o - "$plist") && [ -n "$bundle" ] &&
+  version=$(/usr/bin/plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist") && [ -n "$version" ] &&
+  build=$(/usr/bin/plutil -extract CFBundleVersion raw -expect string -o - "$plist") && [ -n "$build" ] &&
+  /usr/bin/perl -MJSON::PP -0777 -ne '
+    my $platforms = decode_json($_)->{CFBundleSupportedPlatforms};
+    exit !(ref($platforms) eq "ARRAY" && grep { $_ eq "iPhoneOS" } @$platforms);
+  ' "$work/app-info.json" || die 'The IPA is missing required iPhone app metadata'
 if ! codesign --verify --deep --strict "$app" >"$work/signature.log" 2>&1; then
   cat "$work/signature.log" >&2
   die "App signature verification failed. Results: $work"
@@ -183,7 +275,6 @@ wait_for_unlock
 run_device install device install app --device "$device" "$app" --timeout 120
 wait_for_unlock
 run_device installed-app device info apps --device "$device" --include-default-apps --bundle-id "$bundle" --timeout 20
-jq -e --arg id "$bundle" --arg version "$version" --arg build "$build" \
-  '[.result.apps[] | select(.bundleIdentifier == $id and .version == $version and .bundleVersion == $build)] | length == 1' \
-  "$work/installed-app.json" >/dev/null || die "Could not confirm installation. The iPhone did not report the expected app version and build. Results: $work"
+devicectl_json installed "$work/installed-app.json" "$bundle" "$version" "$build" >/dev/null ||
+  die "Could not confirm installation. The iPhone did not report the expected app version and build. Results: $work"
 printf 'Installed on %s: %s, version %s (%s).\n' "$name" "$bundle" "$version" "$build"

@@ -34,7 +34,7 @@ jobs:
       - name: Verify installation from source
         run: |
           make install install-app PREFIX="$RUNNER_TEMP/install" APPDIR="$RUNNER_TEMP/install/Applications"
-          "$RUNNER_TEMP/install/bin/iphone-ipa-installer" --help
+          "$RUNNER_TEMP/install/bin/iphone-ipa-installer" --list
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iphone-ipa-installer-macos
