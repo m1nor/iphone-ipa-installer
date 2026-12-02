@@ -24,10 +24,13 @@ jobs:
           fi
           make package
           (cd dist && shasum -a 256 -c SHA256SUMS)
-          unzip -tq dist/iphone-ipa-installer-macos.zip
-          /usr/bin/ditto -x -k dist/iphone-ipa-installer-macos.zip "$RUNNER_TEMP/package"
-          codesign --verify --deep --strict "$RUNNER_TEMP/package/iPhone IPA Installer.app"
-          "$RUNNER_TEMP/package/iphone-ipa-installer" --help
+          hdiutil verify dist/iphone-ipa-installer-macos.dmg
+          mount_dir=$(mktemp -d)
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" dist/iphone-ipa-installer-macos.dmg
+          trap 'hdiutil detach "$mount_dir"; rmdir "$mount_dir"' EXIT
+          test "$(readlink "$mount_dir/Applications")" = /Applications
+          codesign --verify --deep --strict "$mount_dir/iPhone IPA Installer.app"
+          dist/iphone-ipa-installer --help
       - name: Verify installation from source
         run: |
           make install install-app PREFIX="$RUNNER_TEMP/install" APPDIR="$RUNNER_TEMP/install/Applications"
@@ -35,7 +38,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: iphone-ipa-installer-macos
-          path: dist/
+          path: |
+            dist/iphone-ipa-installer-macos.dmg
+            dist/iphone-ipa-installer
+            dist/SHA256SUMS
           if-no-files-found: error
 
   release:
@@ -53,5 +59,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "$GITHUB_REF_NAME" \
-            iphone-ipa-installer-macos.zip SHA256SUMS \
+            iphone-ipa-installer-macos.dmg iphone-ipa-installer SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

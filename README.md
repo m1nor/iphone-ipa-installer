@@ -10,16 +10,20 @@ Install a signed iOS app package (`.ipa`) on a physical iPhone from Terminal or 
 
 ## Install
 
-Download `iphone-ipa-installer-macos.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/m1nor/iphone-ipa-installer/releases). Check the download with `shasum -a 256 -c SHA256SUMS` before extracting it.
+Download the DMG or standalone CLI from [GitHub Releases](https://github.com/m1nor/iphone-ipa-installer/releases/latest). Compare `shasum -a 256 FILE` with the corresponding entry in the release’s `SHA256SUMS`.
 
-For Terminal, place the extracted command in a directory on your `PATH`.
+### Finder
+
+Open `iphone-ipa-installer-macos.dmg`, drag **iPhone IPA Installer** onto **Applications**, and eject the disk image. The app is ad hoc signed. If Gatekeeper blocks the downloaded copy, build it locally using the source instructions below.
+
+### Terminal
+
+Install the downloaded `iphone-ipa-installer` file into a directory on your `PATH`.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
 install -m 755 iphone-ipa-installer "$HOME/.local/bin/"
 ```
-
-For Finder, move **iPhone IPA Installer.app** into Applications. The app is ad hoc signed. If Gatekeeper blocks the downloaded copy, build it locally using the source instructions below.
 
 ## Install from source
 
@@ -49,4 +53,4 @@ Diagnostics go to `~/Library/Logs/iPhone IPA Installer/`. Each installation or v
 
 ## Build
 
-Run `make check` to build and verify the Finder app or `make package` to create the release ZIP and checksums in `dist/`. GitHub Actions runs the package and installation checks on macOS and publishes releases from tags in the form `vMAJOR.MINOR.PATCH`.
+Run `make check` to build and verify the Finder app or `make package` to create the release DMG, standalone CLI, and checksums in `dist/`. GitHub Actions runs the package and installation checks on macOS and publishes releases from tags in the form `vMAJOR.MINOR.PATCH`.

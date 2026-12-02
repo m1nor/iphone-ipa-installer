@@ -1,10 +1,10 @@
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 APPDIR ?= $(HOME)/Applications
-VERSION ?= 0.1.0
+VERSION ?= 0.1.2
 
 APP := iPhone IPA Installer.app
-ARCHIVE := iphone-ipa-installer-macos.zip
+DMG := iphone-ipa-installer-macos.dmg
 BUILD_APP := build/$(APP)
 
 .PHONY: all build check install install-app package clean
@@ -21,6 +21,8 @@ check: build
 	/bin/bash -n iphone-ipa-installer
 	./iphone-ipa-installer --help
 	/usr/bin/cmp iphone-ipa-installer "$(BUILD_APP)/Contents/Resources/iphone-ipa-installer"
+	/usr/bin/cmp assets/AppIcon.icns "$(BUILD_APP)/Contents/Resources/AppIcon.icns"
+	test "$$(/usr/bin/plutil -extract CFBundleIconFile raw -o - "$(BUILD_APP)/Contents/Info.plist")" = AppIcon.icns
 	/usr/bin/codesign --verify --deep --strict "$(BUILD_APP)"
 
 install:
@@ -34,14 +36,13 @@ install-app: build
 	/usr/bin/codesign --verify --deep --strict "$(DESTDIR)$(APPDIR)/$(APP)"
 
 package: check
-	rm -rf build/package
-	mkdir -p dist build/package
-	/usr/bin/ditto "$(BUILD_APP)" "build/package/$(APP)"
-	/usr/bin/install -m 755 iphone-ipa-installer build/package/iphone-ipa-installer
-	cp README.md build/package/
-	rm -f "dist/$(ARCHIVE)"
-	/usr/bin/ditto -c -k --sequesterRsrc build/package "dist/$(ARCHIVE)"
-	cd dist && /usr/bin/shasum -a 256 "$(ARCHIVE)" > SHA256SUMS
+	rm -rf build/dmg
+	mkdir -p dist build/dmg
+	/usr/bin/ditto "$(BUILD_APP)" "build/dmg/$(APP)"
+	ln -s /Applications build/dmg/Applications
+	/usr/bin/hdiutil create -ov -volname "iPhone IPA Installer" -srcfolder build/dmg -fs HFS+ -format UDZO "dist/$(DMG)"
+	/usr/bin/install -m 755 iphone-ipa-installer dist/iphone-ipa-installer
+	cd dist && /usr/bin/shasum -a 256 "$(DMG)" iphone-ipa-installer > SHA256SUMS
 
 clean:
 	rm -rf build dist
