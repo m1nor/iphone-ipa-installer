@@ -2,3 +2,5 @@
 *.app/
 *.ipa
 /tmp/
+/build/
+/dist/

@@ -19,6 +19,10 @@ app="$stage/$(basename "$target")"
 plist="$app/Contents/Info.plist"
 /usr/bin/plutil -replace CFBundleIdentifier -string com.m1nor.iphone-ipa-installer "$plist" 2>/dev/null ||
     /usr/bin/plutil -insert CFBundleIdentifier -string com.m1nor.iphone-ipa-installer "$plist"
+/usr/bin/plutil -replace CFBundleShortVersionString -string "${VERSION:-0.1.0}" "$plist" 2>/dev/null ||
+    /usr/bin/plutil -insert CFBundleShortVersionString -string "${VERSION:-0.1.0}" "$plist"
+/usr/bin/plutil -replace CFBundleVersion -string "${VERSION:-0.1.0}" "$plist" 2>/dev/null ||
+    /usr/bin/plutil -insert CFBundleVersion -string "${VERSION:-0.1.0}" "$plist"
 /usr/bin/plutil -replace NSAppleEventsUsageDescription -string 'Open Terminal to install the selected IPA on an iPhone.' "$plist"
 /usr/bin/plutil -replace CFBundleDocumentTypes -json '[{"CFBundleTypeName":"iOS App Package","CFBundleTypeRole":"Viewer","LSHandlerRank":"Alternate","CFBundleTypeExtensions":["ipa"],"LSItemContentTypes":["com.apple.itunes.ipa"]}]' "$plist"
 /usr/bin/codesign --force --sign - "$app"

@@ -1,0 +1,57 @@
+name: Build macOS package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Build and verify package
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            export VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          make package
+          (cd dist && shasum -a 256 -c SHA256SUMS)
+          unzip -tq dist/iphone-ipa-installer-macos.zip
+          /usr/bin/ditto -x -k dist/iphone-ipa-installer-macos.zip "$RUNNER_TEMP/package"
+          codesign --verify --deep --strict "$RUNNER_TEMP/package/iPhone IPA Installer.app"
+          "$RUNNER_TEMP/package/iphone-ipa-installer" --help
+      - name: Verify installation from source
+        run: |
+          make install install-app PREFIX="$RUNNER_TEMP/install" APPDIR="$RUNNER_TEMP/install/Applications"
+          "$RUNNER_TEMP/install/bin/iphone-ipa-installer" --help
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: iphone-ipa-installer-macos
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: iphone-ipa-installer-macos
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            iphone-ipa-installer-macos.zip SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

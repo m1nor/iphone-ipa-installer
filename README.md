@@ -1,36 +1,52 @@
 # iPhone IPA Installer
 
-Install a signed iOS app package (`.ipa`) on a physical iPhone from Terminal or Finder. The installer uses Xcode’s `devicectl`, waits if the iPhone is locked, and verifies the installed version and build on the device.
+Install a signed iOS app package (`.ipa`) on a physical iPhone from Terminal or Finder. The installer uses Xcode’s `devicectl`, waits for a locked iPhone to be unlocked, and verifies the installed version and build on the device.
 
 ## Requirements
 
 - macOS with Xcode selected as the active developer directory and `devicectl` available.
 - `jq` available in Terminal.
-- A connected iPhone that trusts this Mac and an IPA signed and provisioned for that device. Enable Developer Mode on the iPhone if the build requires it.
+- An iPhone that trusts this Mac and an IPA signed and provisioned for that device. Enable Developer Mode if the build requires it.
 
-## Terminal
+## Install
 
-Run these commands from the project directory.
+Download `iphone-ipa-installer-macos.zip` and `SHA256SUMS` from [GitHub Releases](https://github.com/m1nor/iphone-ipa-installer/releases). Check the download with `shasum -a 256 -c SHA256SUMS` before extracting it.
+
+For Terminal, place the extracted command in a directory on your `PATH`.
 
 ```sh
-./iphone-ipa-installer --list
-./iphone-ipa-installer --check "/path/to/My App.ipa"
-./iphone-ipa-installer "/path/to/My App.ipa"
-./iphone-ipa-installer --device UDID "/path/to/My App.ipa"
+mkdir -p "$HOME/.local/bin"
+install -m 755 iphone-ipa-installer "$HOME/.local/bin/"
+```
+
+For Finder, move **iPhone IPA Installer.app** into Applications. The app is ad hoc signed. If Gatekeeper blocks the downloaded copy, build it locally using the source instructions below.
+
+## Install from source
+
+```sh
+git clone https://github.com/m1nor/iphone-ipa-installer.git
+cd iphone-ipa-installer
+make install
+make install-app
+```
+
+`make install` places the CLI in `~/.local/bin` and `make install-app` copies the Finder app to `~/Applications`. Add `$HOME/.local/bin` to your shell’s `PATH` if needed. Override `PREFIX` for the CLI or `APPDIR` for the Finder app to use another location.
+
+## Usage
+
+```sh
+iphone-ipa-installer --list
+iphone-ipa-installer --check "/path/to/My App.ipa"
+iphone-ipa-installer "/path/to/My App.ipa"
+iphone-ipa-installer --device UDID "/path/to/My App.ipa"
 ```
 
 With no `--device`, the installer uses the only connected iPhone. If none are connected, it uses the only known iPhone. Run `--help` for all options.
 
-## Finder
+In Finder, right-click an IPA and choose **Open With → iPhone IPA Installer**. Use **Other…** to locate the app if needed. Allow the app to control Terminal if macOS asks. Terminal closes the installation window after success and leaves it open if the installation fails.
 
-Build the app bundle into an existing directory. The destination app must not already exist.
+Diagnostics go to `~/Library/Logs/iPhone IPA Installer/`. Each installation or validation keeps a copy of the IPA and its extracted app there.
 
-```sh
-./build.sh "$HOME/Applications/iPhone IPA Installer.app"
-```
+## Build
 
-In Finder, right-click an IPA and choose **Open With → iPhone IPA Installer**. Use **Other…** to locate the app if Finder does not list it. Allow the app to control Terminal if macOS asks. Terminal closes the installation window after success and leaves it open if the installation fails.
-
-## Logs
-
-Each run writes diagnostics to `~/Library/Logs/iPhone IPA Installer/`. Installation and validation runs keep a copy of the IPA and its extracted app in that directory. Delete the run directory when you no longer need it.
+Run `make check` to build and verify the Finder app or `make package` to create the release ZIP and checksums in `dist/`. GitHub Actions runs the package and installation checks on macOS and publishes releases from tags in the form `vMAJOR.MINOR.PATCH`.
