@@ -4,7 +4,7 @@ Install a signed iOS app package (`.ipa`) on a physical iPhone from Terminal or 
 
 ## Requirements
 
-- macOS with Xcode selected as the active developer directory and `devicectl` available.
+- macOS 13 or later for the Finder app, with Xcode selected as the active developer directory and `devicectl` available.
 - An iPhone that trusts this Mac and an IPA signed and provisioned for that device. Enable Developer Mode if the build requires it.
 
 ## Install
@@ -46,7 +46,7 @@ iphone-ipa-installer --device UDID "/path/to/My App.ipa"
 
 With no `--device`, the installer uses the only connected iPhone. If none are connected, it uses the only known iPhone. Run `--help` for all options.
 
-In Finder, right-click an IPA and choose **Open With → iPhone IPA Installer**. Use **Other…** to locate the app if needed. Allow the app to control Terminal if macOS asks. Terminal closes the installation window after success and leaves it open if the installation fails.
+Open **iPhone IPA Installer** and click **Open IPA…**, or right-click an IPA in Finder and choose **Open With → iPhone IPA Installer**. The app shows installation progress in its window. When launched from Finder with an IPA, it closes after successful installation and stays open on failure. When you select an IPA inside the app, it keeps the result visible. Use **Show Logs** to open the diagnostics folder for the current attempt.
 
 Diagnostics go to `~/Library/Logs/iPhone IPA Installer/`. Each installation or validation keeps a copy of the IPA and its extracted app there.
 
